@@ -571,7 +571,9 @@ static TABLE: [HostDevice; 11] = [
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: true,
     },
-// The table, in match order (the home device first).
+];
+
+/// The table, in match order (the home device first).
 pub fn host_table() -> &'static [HostDevice] {
     &TABLE
 }
