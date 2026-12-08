@@ -44,3 +44,4 @@ foldable parts: the main panel's DRM takeover, the two touchscreens, and the lid
    repo's devices.json row once the app reads it).
 2. A hosted session reaching the iOS lock screen on the main panel, touch answering.
 3. Volume Up + Volume Down returning to One UI in place.
+
