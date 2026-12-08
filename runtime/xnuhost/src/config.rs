@@ -29,8 +29,12 @@ pub const MAX_CPUS: usize = 8;
 /// XH_MAX_DISKS.
 pub const MAX_DISKS: usize = 6;
 
-/// boot-args holds at most this many bytes with its NUL (xnuhost.h's `char boot_args[1024]`).
-pub const BOOT_ARGS_SIZE: usize = 1024;
+/// boot-args holds at most this many bytes with its NUL: the command line of a hosted kernel with patch 0130
+/// (`xnuloader::boot::BOOT_LINE_LENGTH_HOSTED`, 4x Apple's 1024 since 2026-12-08). An older kernel takes
+/// [`BOOT_ARGS_SIZE_OLD_KERNEL`]; [`fit_old_kernel`] makes the line fit it.
+pub const BOOT_ARGS_SIZE: usize = 4096;
+/// The command line of a kernel without patch 0130 (`xnuloader::boot::BOOT_LINE_LENGTH`), its NUL included.
+pub const BOOT_ARGS_SIZE_OLD_KERNEL: usize = 1024;
 /// The text fixups' list at most, the NULs included (`char text_fixups[1024]`).
 pub const TEXT_FIXUPS_SIZE: usize = 1024;
 
@@ -205,6 +209,15 @@ named!(
     /// display-format=: the frame's pixels. bgrx (the default, XH_PIXELS_BGRX8) or rgba16f (half floats, wide colour
     /// and EDR kept; the guest is told oneios-display-wide=1).
     DisplayFormat { Bgrx8 = "bgrx", Rgba16f = "rgba16f" }
+);
+named!(
+    /// display-resolution=: auto (default: this phone's default guest frame), balanced (1179x2556 @3x, artwork-subtype 2556),
+    /// or native (full host panel resolution at @3x, bypassing any device-row downscale while keeping corner-radius).
+    DisplayResolution { Auto = "auto", Balanced = "balanced", Native = "native" }
+);
+named!(
+    /// display-hz=: auto (default: this phone's default refresh rate), 60 (cooler 60 Hz cap), or 120 (120 Hz ProMotion).
+    DisplayHz { Auto = "auto", Hz60 = "60", Hz120 = "120" }
 );
 named!(
     /// gpu=: auto (3D when the host has KGSL, udmabuf and a dma heap; on an amdgpu host without KGSL, the amdgpu
@@ -527,6 +540,7 @@ const GIVEN_KEYS: &[&str] = &[
     "product-id",
     "memory-class",
     "brightness-hold-off",
+    "clocks-top",
     "haptic-min-intensity",
     "vm-backend",
     "gunyah-mem-mib",
@@ -566,6 +580,8 @@ const GIVEN_KEYS: &[&str] = &[
     "identity-model",
     "identity-udid-version",
     "identity-production-fuses",
+    "display-resolution",
+    "display-hz",
     "display-post",
     "display-present",
     "display-ack",
@@ -768,6 +784,11 @@ pub struct Config {
     pub memory_class: MemoryClass,
     /// brightness-hold-off=0|1 (0): hold non-zero brightness writes while iOS's display is off (brightness bridge)
     pub brightness_hold_off: bool,
+    /// clocks-top=hardware|oneui (hardware): the OneOS switch's CPU clock ceiling for the session, read only by the
+    /// switch through `--host-info` (`clocks-top=oneui` there): oneui keeps One UI's scaling_max_freq and
+    /// cpufreq_max_limit as they were at the switch instead of lifting them to the hardware's top (docs/s25.md, the
+    /// S25 Ultra heat of 2026-12-08). xnuhost itself runs the same either way.
+    pub clocks_top_oneui: bool,
     /// haptic-min-intensity=0..1000 (0): drop vibration requests weaker than N of 1000 (haptics bridge)
     pub haptic_min_intensity: u32,
     /// vm-backend=xnuhost|auto|kvm|gunyah (default xnuhost; docs/gunyah.md): opt-in native EL1 VM backend selection.
@@ -851,6 +872,10 @@ pub struct Config {
     /// and CoreUI and Core Animation hand ASTC images to the GPU (NativeMetal's frontend lays them out, DVMLinearTextureLayout)
     /// instead of decoding them on the CPU; 0: both dropped, as before 2026-11-25 (runtime/loader machine.rs set_featuresets)
     pub astc: bool,
+    /// display-resolution (auto): preset for guest frame resolution (auto | balanced | native); explicit width/height win.
+    pub display_resolution: DisplayResolution,
+    /// display-hz (auto): preset for guest refresh rate (auto | 60 | 120); explicit hz= wins.
+    pub display_hz: DisplayHz,
     /// display-post (apart): the display helper reads and answers each frame while it waits for a buffer and posts
     /// the last (fix/frame-path); serial: it reads no frame until the last is posted (before 2026-11-24)
     pub display_post_serial: bool,
@@ -1067,6 +1092,17 @@ fn flag(value: &str) -> Result<bool, BadSetting> {
     }
 }
 
+/// One of two named values: `off` false, `on` true.
+fn named_bool(value: &str, off: &str, on: &str) -> Result<bool, BadSetting> {
+    if value == off {
+        Ok(false)
+    } else if value == on {
+        Ok(true)
+    } else {
+        Err(BadSetting)
+    }
+}
+
 /// A whole decimal number in [lo, hi] (strtol: leading blanks and a sign allowed, nothing after).
 fn number(value: &str, lo: i64, hi: i64) -> Result<u32, BadSetting> {
     match parse::strtol(value, 10) {
@@ -1216,6 +1252,7 @@ impl Config {
             product_id: true,
             memory_class: MemoryClass::Off,
             brightness_hold_off: false,
+            clocks_top_oneui: false,
             haptic_min_intensity: 0,
             vm_backend: VmBackend::Xnuhost,
             gunyah_mem_mib: 0,
@@ -1255,6 +1292,8 @@ impl Config {
             identity_udid_version: None,
             identity_production_fuses: false,
             astc: true,
+            display_resolution: DisplayResolution::Auto,
+            display_hz: DisplayHz::Auto,
             display_post_serial: false,
             display_present_ahb: true,
             display_ack_send: false,
@@ -1336,7 +1375,7 @@ impl Config {
             "kernel" => self.kernel = text(value, 512)?,
             "identity" => self.identity = text(value, 512)?,
             "boot-args" => self.boot_args = text(value, BOOT_ARGS_SIZE)?,
-            "boot-args-add" => self.boot_args_add = text(value, 512)?,
+            "boot-args-add" => self.boot_args_add = text(value, BOOT_ARGS_SIZE)?,
             "display" => {
                 text(value, 16)?;
                 match DisplayBackend::parse(value) {
@@ -1462,6 +1501,7 @@ impl Config {
             }
             "memory-class" => self.memory_class = named(parse_memory_class(value))?,
             "brightness-hold-off" => self.brightness_hold_off = flag(value)?,
+            "clocks-top" => self.clocks_top_oneui = named_bool(value, "hardware", "oneui")?,
             "haptic-min-intensity" => self.haptic_min_intensity = number(value, 0, 1000)?,
             "vm-backend" => self.vm_backend = named(VmBackend::parse(value))?,
             "gunyah-mem-mib" => self.gunyah_mem_mib = number(value, 0, 65536)?,
@@ -1528,6 +1568,8 @@ impl Config {
             }
             "identity-production-fuses" => self.identity_production_fuses = flag(value)?,
             "astc" => self.astc = flag(value)?,
+            "display-resolution" => self.display_resolution = named(DisplayResolution::parse(value))?,
+            "display-hz" => self.display_hz = named(DisplayHz::parse(value))?,
             "display-post" => {
                 self.display_post_serial = named(match value {
                     "apart" => Some(false),
@@ -1731,7 +1773,7 @@ impl Config {
                             return Err(e);
                         }
                     } else if a == "--set" {
-                        let Some((key, value)) = v.split_once('=').filter(|_| v.len() < 1200) else {
+                        let Some((key, value)) = v.split_once('=').filter(|_| v.len() < BOOT_ARGS_SIZE + 176) else {
                             return Err(ConfigError::new("--set takes KEY=VALUE"));
                         };
                         if self.set(key, value).is_err() {
@@ -1799,6 +1841,7 @@ impl Config {
         take!(self, image, "product-id", product_id);
         take!(self, image, "memory-class", memory_class);
         take!(self, image, "brightness-hold-off", brightness_hold_off);
+        take!(self, image, "clocks-top", clocks_top_oneui);
         take!(self, image, "haptic-min-intensity", haptic_min_intensity);
         take!(self, image, "vm-backend", vm_backend);
         take!(self, image, "gunyah-mem-mib", gunyah_mem_mib);
@@ -1959,6 +2002,9 @@ impl Config {
         {
             self.brightness_hold_off = device.brightness_hold_off;
         }
+        if !self.given("clocks-top") && !image.given("clocks-top") && device.given("clocks-top") {
+            self.clocks_top_oneui = device.clocks_top_oneui;
+        }
         take!(self, image, "timer-coalesce", timer_coalesce);
         take!(self, image, "non-pac-emu", non_pac_emu);
         take!(self, image, "a64-table", a64_table);
@@ -2015,6 +2061,8 @@ impl Config {
                 "haptics-native-impacts=1 needs bridges=1, haptics=auto, hw-backend-haptics=treble and hw-backend-fallback=0",
             ));
         }
+        take!(self, image, "display-resolution", display_resolution);
+        take!(self, image, "display-hz", display_hz);
         if self.height == 0 {
             self.height = image.height;
         }
@@ -2022,7 +2070,11 @@ impl Config {
             self.hz = image.hz;
         }
         if self.hz == 0 {
-            self.hz = device.hz; // the host phone's rate (the galaxy-a56 row: 60, the fork's CPU-composited A56)
+            self.hz = match self.display_hz {
+                DisplayHz::Auto => device.hz, // the host phone's rate (S25 Ultra / A56: 60; S24 Ultra: 0 = panel 120)
+                DisplayHz::Hz60 => 60,
+                DisplayHz::Hz120 => 120,
+            };
         }
         // panel-fallback: the command line's, else the image set's, else the host phone's
         self.panel_fallback = self.panel_fallback.or(image.panel_fallback).or(device.panel_fallback);
@@ -2068,11 +2120,27 @@ impl Config {
         if !self.given("sensors-hz") && !image.given("sensors-hz") && device.given("sensors-hz") {
             self.sensors_hz = device.sensors_hz;
         }
-        if self.width == 0 && self.height == 0 && device.width != 0 && device.height != 0 {
-            self.width = device.width;
-            self.height = device.height;
-            if device.given("scale") && !self.given("scale") {
-                self.scale = device.scale;
+        match self.display_resolution {
+            DisplayResolution::Auto => {
+                if self.width == 0 && self.height == 0 && device.width != 0 && device.height != 0 {
+                    self.width = device.width;
+                    self.height = device.height;
+                    if device.given("scale") && !self.given("scale") {
+                        self.scale = device.scale;
+                    }
+                }
+            }
+            DisplayResolution::Balanced => {
+                if self.width == 0 && self.height == 0 {
+                    self.width = 1179;
+                    self.height = 2556;
+                    if !self.given("scale") && !image.given("scale") {
+                        self.scale = 3;
+                    }
+                }
+            }
+            DisplayResolution::Native => {
+                // Keep width/height at 0 (host panel's native mode) unless explicitly set; ignore device-row downscale.
             }
         }
         take!(self, image, "scale-fixup", scale_fixup);
@@ -2081,8 +2149,20 @@ impl Config {
             self.corner_radius = device.corner_radius;
         }
         take!(self, image, "artwork-subtype", artwork_subtype);
-        if !self.given("artwork-subtype") && !image.given("artwork-subtype") && device.given("artwork-subtype") {
-            self.artwork_subtype = device.artwork_subtype;
+        if !self.given("artwork-subtype") && !image.given("artwork-subtype") {
+            match self.display_resolution {
+                DisplayResolution::Auto => {
+                    if device.given("artwork-subtype") {
+                        self.artwork_subtype = device.artwork_subtype;
+                    }
+                }
+                DisplayResolution::Balanced => {
+                    if self.width == 1179 && self.height == 2556 {
+                        self.artwork_subtype = 2556;
+                    }
+                }
+                DisplayResolution::Native => {}
+            }
         }
         take!(self, image, "ios16-fixup", ios16_fixup);
         if self.text_fixups.is_empty() {
@@ -2487,7 +2567,18 @@ impl Config {
             bhw::host_choose(&self.host_device, &self.host_props, &self.host_root).map_err(ConfigError::new)?;
         Ok(match entry {
             Some(e) => {
-                format!("host-info: device={} takeover={} ({why})", e.name, if e.takeover { "yes" } else { "no" })
+                // clocks-top (the switch reads it here): the command line or the conf files, else the row, else hardware.
+                let oneui = if self.given("clocks-top") {
+                    self.clocks_top_oneui
+                } else {
+                    e.config.contains(&"clocks-top=oneui")
+                };
+                format!(
+                    "host-info: device={} takeover={}{} ({why})",
+                    e.name,
+                    if e.takeover { "yes" } else { "no" },
+                    if oneui { " clocks-top=oneui" } else { "" }
+                )
             }
             None => format!("host-info: device=none takeover=no ({why}; read: {})", bhw::host_describe(&facts)),
         })
@@ -2537,19 +2628,32 @@ impl Config {
         match key {
             "gpu" => self.given("gpu") || image.given("gpu"),
             "panel-fallback" => self.panel_fallback.is_some() || image.panel_fallback.is_some(),
-            "hz" => self.hz != 0 || image.hz != 0,
-            // the frame is taken as one (width, height, scale): not where a width or a height is given above
+            "hz" => {
+                self.hz != 0
+                    || image.hz != 0
+                    || self.display_hz != DisplayHz::Auto
+                    || image.display_hz != DisplayHz::Auto
+            }
+            // the frame is taken as one (width, height, scale): not where a width/height or display-resolution override is given above
             "width" | "height" | "scale" => {
-                self.width != 0
+                let res_override = self.display_resolution != DisplayResolution::Auto
+                    || image.display_resolution != DisplayResolution::Auto;
+                res_override
+                    || self.width != 0
                     || self.height != 0
                     || image.width != 0
                     || image.height != 0
                     || (key == "scale" && self.given("scale"))
             }
+            "artwork-subtype" => {
+                self.given(key)
+                    || image.given(key)
+                    || self.display_resolution != DisplayResolution::Auto
+                    || image.display_resolution != DisplayResolution::Auto
+            }
             "return-graceful-ms"
             | "astc"
             | "corner-radius"
-            | "artwork-subtype"
             | "thermal-cap"
             | "thermal-cap-dwell-ms"
             | "thermal-cap-uclamp-max"
@@ -2569,6 +2673,7 @@ impl Config {
             | "sensors-hz"
             | "memory-class"
             | "brightness-hold-off"
+            | "clocks-top"
             | "task-trim-idle"
             | "cpu-pin"
             | "wifi-cell-if-no-wifi"
@@ -2703,6 +2808,7 @@ fn device_key(key: &str) -> bool {
             | "sensors-hz"
             | "memory-class"
             | "brightness-hold-off"
+            | "clocks-top"
             | "task-trim-idle"
             | "cpu-pin"
             | "wifi-cell-if-no-wifi"
@@ -3315,6 +3421,8 @@ impl Config {
             "wifi-joined-scan" => self.wifi_joined_scan.as_str().to_string(),
             "encoder-10bit" => self.encoder_10bit.as_str().to_string(),
             "encoder-warmup" => on(self.encoder_warmup),
+            "display-resolution" => self.display_resolution.as_str().to_string(),
+            "display-hz" => self.display_hz.as_str().to_string(),
             "display-post" => (if self.display_post_serial { "serial" } else { "apart" }).to_string(),
             "display-ack" => (if self.display_ack_send { "send" } else { "done" }).to_string(),
             "display-present" => (if self.display_present_ahb { "ahb" } else { "window" }).to_string(),
@@ -3332,6 +3440,7 @@ impl Config {
                 MemoryClass::Fixed(n) => n.to_string(),
             },
             "brightness-hold-off" => on(self.brightness_hold_off),
+            "clocks-top" => (if self.clocks_top_oneui { "oneui" } else { "hardware" }).to_string(),
             "haptic-min-intensity" => self.haptic_min_intensity.to_string(),
             "cpu-ui-hold-ms" => self.cpu_ui_hold_ms.to_string(),
             "frame-gap-probe" => on(self.frame_gap_probe),
@@ -3614,6 +3723,42 @@ pub fn meminfo(path: impl AsRef<Path>) -> Option<(u64, u64)> {
         [Some(total), Some(available)] if total != 0 => Some((total, available)),
         _ => None,
     }
+}
+
+/// The boot arguments for a kernel without hosted patch 0130, whose command line holds `size` bytes with its NUL
+/// (1024): when `args` is too long, labels are dropped from the end of its last `oneios-disable-jobs-add=` list (the
+/// part that grows: a host row's extra jobs, such as the S25 Ultra's biomed and modelcatalogd, are its last), and the
+/// word itself once it is empty; the guest then runs those jobs, as it did before. Returns the labels dropped; Err when
+/// the line still does not fit (the session must not boot with a cut line).
+pub fn fit_old_kernel(args: &mut String, size: usize) -> Result<Vec<String>, NoRoom> {
+    const ADD: &str = "oneios-disable-jobs-add=";
+    let mut dropped = Vec::new();
+    if args.len() < size {
+        return Ok(dropped);
+    }
+    let mut list: Vec<String> = args.split(' ').map(str::to_string).collect();
+    if let Some(at) = list.iter().rposition(|w| w.starts_with(ADD)) {
+        let mut labels: Vec<String> = list[at][ADD.len()..].split(',').map(str::to_string).collect();
+        let mut len = args.len();
+        while len >= size {
+            let Some(label) = labels.pop() else { break };
+            // the label and its comma; the last one takes the word and its space with it
+            len -=
+                if labels.is_empty() { ADD.len() + label.len() + usize::from(list.len() > 1) } else { label.len() + 1 };
+            dropped.push(label);
+        }
+        if labels.is_empty() {
+            list.remove(at);
+        } else {
+            list[at] = format!("{ADD}{}", labels.join(","));
+        }
+        *args = list.join(" ");
+    }
+    dropped.reverse();
+    if args.len() >= size {
+        return Err(NoRoom);
+    }
+    Ok(dropped)
 }
 
 #[cfg(test)]
