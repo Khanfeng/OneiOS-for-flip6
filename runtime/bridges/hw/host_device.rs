@@ -513,7 +513,7 @@ static TABLE: [HostDevice; 11] = [
         ],
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: true,
-    },,
+    },
     // Galaxy Z Flip6, docs/flip6.md, profiles/host-galaxy-flip6-sm8650.toml. [F] SM-F741*, b6q, SM8650,
     // platform pineapple (probe on the owner's SM-F741B, 2026-12-08: F741BXXU4EZJC, Android 17 One UI 9,
     // kernel 6.1.162-android14-11 — the same kernel build as the S24 Ultra's record; root KernelSU).
@@ -540,7 +540,7 @@ static TABLE: [HostDevice; 11] = [
         ],
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: false,
-    }
+    },
 ];
 
 /// The table, in match order (the home device first).
